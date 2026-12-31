@@ -6,7 +6,6 @@ description = "Backup and restore your Arch/KDE setup in one command — panels,
 license = "GPL-3.0-or-later"
 authors = ["Youness Eddahby"]
 repository = "https://github.com/younesseddahby/dhb-backup"
-homepage = "https://github.com/younesseddahby/dhb-backup"
 
 [dependencies]
 tar = "0.4"
