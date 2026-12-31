@@ -551,6 +551,12 @@ fn usage() {
 }
 
 fn main() {
+    // Rust ignores SIGPIPE, so println! panics when piped into `head`.
+    // Restore the default disposition: die quietly like other CLI tools.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(|s| s.as_str()) {
         Some("save") => save(args.get(1).map(PathBuf::from), &home()).map(|_| ()),
