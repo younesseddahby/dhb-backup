@@ -23,6 +23,13 @@ dhb-backup restore my-setup.tar.gz --dry-run
 # Restore configs (current configs are auto-backed up first to
 # ~/dhb-backup-before-restore-<date>.tar.gz)
 dhb-backup restore my-setup.tar.gz
+
+# Compare a backup against your current setup (changed/missing/identical)
+dhb-backup diff my-setup.tar.gz
+
+# Restore only some categories
+dhb-backup restore my-setup.tar.gz --only kde,shortcuts
+dhb-backup restore my-setup.tar.gz --only packages,fonts,shell,wallpaper
 ```
 
 Restore places config files and **prints** the package install commands
@@ -54,7 +61,6 @@ the first build download stays small.
 
 ## Roadmap
 
-- Diff preview before restore
 - Optional package auto-install
 - GUI (Tauri, same stack as To Do)
 - Encrypted backups, sync to a private repo

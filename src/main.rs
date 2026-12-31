@@ -160,10 +160,32 @@ fn run_capture(cmd: &str, args: &[&str]) -> Option<String> {
 }
 
 fn hostname() -> String {
-    run_capture("hostname", &[])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".into())
+    hostname_from(
+        std::env::var("HOSTNAME").ok(),
+        std::fs::read_to_string("/etc/hostname").ok(),
+        run_capture("hostname", &[]),
+        std::fs::read_to_string("/proc/sys/kernel/hostname").ok(),
+    )
+}
+
+/// First non-empty candidate wins. /etc/hostname is the reliable source on
+/// Arch; the `hostname` command may be absent (inetutils not installed),
+/// which is how manifests ended up saying "unknown".
+fn hostname_from(
+    env: Option<String>,
+    etc_hostname: Option<String>,
+    cmd: Option<String>,
+    proc_hostname: Option<String>,
+) -> String {
+    for cand in [etc_hostname, proc_hostname, env, cmd] {
+        if let Some(v) = cand {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    "unknown".into()
 }
 
 fn distro() -> String {
@@ -471,22 +493,144 @@ fn list(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+
+// ---------------------------------------------------------------- categories
+
+/// Restore categories for --only. Every saved file belongs to exactly one.
+const CATEGORIES: &[&str] = &["kde", "shortcuts", "packages", "fonts", "shell", "wallpaper"];
+
+fn category_of(rel: &str) -> &'static str {
+    match rel {
+        ".config/kglobalshortcutsrc" | ".config/kcminputrc" | ".config/kxkbrc" => "shortcuts",
+        ".bashrc" | ".zshrc" | ".profile" => "shell",
+        ".config/fontconfig/fonts.conf" => "fonts",
+        _ if rel.starts_with("Pictures/")
+            || [".jpg", ".jpeg", ".png", ".webp"]
+                .iter()
+                .any(|e| rel.to_lowercase().ends_with(e)) =>
+        {
+            "wallpaper"
+        }
+        _ => "kde",
+    }
+}
+
+fn parse_only(args: &[String]) -> Result<Option<Vec<String>>, String> {
+    let mut only = None;
+    let mut i = 0;
+    while i < args.len() {
+        let value = if args[i] == "--only" {
+            i += 1;
+            args.get(i).cloned()
+        } else if let Some(v) = args[i].strip_prefix("--only=") {
+            Some(v.to_string())
+        } else {
+            None
+        };
+        if let Some(v) = value {
+            let cats: Vec<String> = v
+                .split(',')
+                .map(|c| c.trim().to_lowercase())
+                .filter(|c| !c.is_empty())
+                .collect();
+            for c in &cats {
+                if !CATEGORIES.contains(&c.as_str()) {
+                    return Err(format!(
+                        "unknown category '{c}' (valid: {})",
+                        CATEGORIES.join(", ")
+                    ));
+                }
+            }
+            if cats.is_empty() {
+                return Err("--only needs at least one category".into());
+            }
+            only = Some(cats);
+        }
+        i += 1;
+    }
+    Ok(only)
+}
+
+fn selected(only: &Option<Vec<String>>, category: &str) -> bool {
+    only.as_ref().map_or(true, |cats| cats.iter().any(|c| c == category))
+}
+
+// ---------------------------------------------------------------- diff
+
+#[derive(Default, Debug, PartialEq)]
+struct Diff {
+    changed: Vec<String>,
+    missing: Vec<String>,
+    identical: usize,
+}
+
+fn diff_archive(a: &Archive, base: &Path) -> Diff {
+    let mut d = Diff::default();
+    for (rel, bytes) in &a.home_files {
+        match std::fs::read(base.join(rel)) {
+            Ok(current) if current == *bytes => d.identical += 1,
+            Ok(_) => d.changed.push(rel.clone()),
+            Err(_) => d.missing.push(rel.clone()),
+        }
+    }
+    d
+}
+
+fn diff(path: &Path, base: &Path) -> Result<(), String> {
+    let a = read_archive(path)?;
+    println!(
+        "Backup from {} ({}, {}) vs {}",
+        a.manifest.hostname,
+        a.manifest.distro,
+        a.manifest.created,
+        base.display()
+    );
+    let d = diff_archive(&a, base);
+    println!(
+        "\n{} changed, {} missing, {} identical (of {} files)",
+        d.changed.len(),
+        d.missing.len(),
+        d.identical,
+        a.home_files.len()
+    );
+    for rel in &d.changed {
+        println!("  changed: {rel}");
+    }
+    for rel in &d.missing {
+        println!("  missing: {rel}");
+    }
+    if d.changed.is_empty() && d.missing.is_empty() {
+        println!("  everything already matches this backup.");
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- restore
 
-fn restore(path: &Path, dry_run: bool, base: &Path) -> Result<(), String> {
+fn restore(path: &Path, dry_run: bool, only: &Option<Vec<String>>, base: &Path) -> Result<(), String> {
     let a = read_archive(path)?;
     println!(
         "Backup from {} ({}, {})",
         a.manifest.hostname, a.manifest.distro, a.manifest.created
     );
 
+    let files: Vec<&(String, Vec<u8>)> = a
+        .home_files
+        .iter()
+        .filter(|(rel, _)| selected(only, category_of(rel)))
+        .collect();
+    if let Some(cats) = only {
+        println!("Restoring only: {}", cats.join(", "));
+    }
+
     if dry_run {
-        println!("\n[dry-run] would write {} files under {}:", a.home_files.len(), base.display());
-        for (rel, _) in &a.home_files {
+        println!("\n[dry-run] would write {} files under {}:", files.len(), base.display());
+        for (rel, _) in &files {
             let state = if base.join(rel).exists() { "overwrite" } else { "create" };
             println!("  {state}: {rel}");
         }
-        print_install_commands(&a, true);
+        print_install_commands(&a, true, only);
+        print_next_steps(&a, true, only);
         println!("\n[dry-run] nothing was changed.");
         return Ok(());
     }
@@ -499,7 +643,7 @@ fn restore(path: &Path, dry_run: bool, base: &Path) -> Result<(), String> {
     }
 
     let mut written = 0;
-    for (rel, bytes) in &a.home_files {
+    for (rel, bytes) in &files {
         let Some(safe) = safe_rel_path(Path::new(rel)) else { continue };
         let dest = base.join(safe);
         if let Some(parent) = dest.parent() {
@@ -508,12 +652,16 @@ fn restore(path: &Path, dry_run: bool, base: &Path) -> Result<(), String> {
         std::fs::write(&dest, bytes).map_err(|e| format!("write {}: {e}", dest.display()))?;
         written += 1;
     }
-    println!("Restored {written} config files. Log out and back in for KDE to pick them up.");
-    print_install_commands(&a, false);
+    println!("Restored {written} config files.");
+    print_install_commands(&a, false, only);
+    print_next_steps(&a, false, only);
     Ok(())
 }
 
-fn print_install_commands(a: &Archive, dry_run: bool) {
+fn print_install_commands(a: &Archive, dry_run: bool, only: &Option<Vec<String>>) {
+    if !selected(only, "packages") {
+        return;
+    }
     let prefix = if dry_run { "[dry-run] " } else { "" };
     let join = |name: &str| -> Option<String> {
         a.lists.get(name).map(|s| {
@@ -538,13 +686,59 @@ fn print_install_commands(a: &Archive, dry_run: bool) {
     }
 }
 
+
+fn print_next_steps(a: &Archive, dry_run: bool, only: &Option<Vec<String>>) {
+    let prefix = if dry_run { "[dry-run] " } else { "" };
+    println!("\n{prefix}next steps:");
+    let mut n = 1;
+    if selected(only, "packages")
+        && (a.lists.contains_key("pacman-explicit.txt") || a.lists.contains_key("pacman-aur.txt"))
+    {
+        println!("  {n}. Run the package install commands above (official first, then AUR).");
+        n += 1;
+    }
+    if !a.manifest.listed.is_empty()
+        && (selected(only, "kde") || selected(only, "fonts") || selected(only, "wallpaper"))
+    {
+        println!("  {n}. Reinstall/re-download the listed-only items (never copied into the backup):");
+        for (dir, names) in &a.manifest.listed {
+            // fonts category: only font dirs; wallpaper: only wallpaper dirs;
+            // kde: themes/icons/plasma. Default (all) shows everything.
+            let show = match dir.as_str() {
+                d if d.contains("fonts") => selected(only, "fonts"),
+                d if d.contains("Wallpapers") => selected(only, "wallpaper"),
+                _ => selected(only, "kde"),
+            };
+            if show {
+                println!("       {dir}: {}", names.join(", "));
+            }
+        }
+        n += 1;
+    }
+    if selected(only, "fonts") && a.lists.contains_key("fonts.txt") {
+        println!(
+            "  {n}. Fonts in the backup list ({} families) come from packages — install the font packages above, then run: fc-cache -f",
+            a.manifest.packages.get("fonts.txt").copied().unwrap_or(0)
+        );
+        n += 1;
+    }
+    if selected(only, "kde") || selected(only, "shortcuts") || selected(only, "wallpaper") {
+        println!("  {n}. Log out and back in — panels, shortcuts and wallpaper only apply on a fresh KDE session.");
+        n += 1;
+    }
+    if selected(only, "shell") {
+        println!("  {n}. Open a new terminal (or run: source ~/.zshrc) for shell changes.");
+    }
+}
+
 // ---------------------------------------------------------------- main
 
 fn usage() {
     eprintln!(
         "dhb-backup {version} — backup/restore your Arch/KDE setup\n\n\
          USAGE:\n  dhb-backup save [output.tar.gz]\n  \
-         dhb-backup restore <file.tar.gz> [--dry-run]\n  \
+         dhb-backup restore <file.tar.gz> [--dry-run] [--only kde,shortcuts,packages,fonts,shell,wallpaper]\n  \
+         dhb-backup diff <file.tar.gz>\n  \
          dhb-backup list <file.tar.gz>",
         version = env!("CARGO_PKG_VERSION")
     );
@@ -564,8 +758,14 @@ fn main() {
             Some(p) => list(Path::new(p)),
             None => Err("list needs a backup file".into()),
         },
+        Some("diff") => match args.get(1) {
+            Some(p) => diff(Path::new(p), &home()),
+            None => Err("diff needs a backup file".into()),
+        },
         Some("restore") => match args.get(1) {
-            Some(p) => restore(Path::new(p), args.iter().any(|a| a == "--dry-run"), &home()),
+            Some(p) => parse_only(&args).and_then(|only| {
+                restore(Path::new(p), args.iter().any(|a| a == "--dry-run"), &only, &home())
+            }),
             None => Err("restore needs a backup file".into()),
         },
         _ => {
@@ -644,7 +844,7 @@ mod tests {
         assert_eq!(read.manifest.files.len(), 2);
 
         std::fs::create_dir_all(&dst).unwrap();
-        restore(&archive, false, &dst).unwrap();
+        restore(&archive, false, &None, &dst).unwrap();
         assert_eq!(
             std::fs::read_to_string(dst.join(".config/kwinrc")).unwrap(),
             "[Windows]\nFocus=1\n"
@@ -692,6 +892,62 @@ mod tests {
             read.manifest.listed[".local/share/fonts"],
             vec!["BigFont.ttf".to_string()]
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+    #[test]
+    fn hostname_fallbacks() {
+        assert_eq!(
+            hostname_from(None, Some("x395\n".into()), None, None),
+            "x395"
+        );
+        assert_eq!(
+            hostname_from(Some("envhost".into()), Some("  \n".into()), None, Some("prochost".into())),
+            "prochost"
+        );
+        assert_eq!(hostname_from(None, None, Some("cmdhost\n".into()), None), "cmdhost");
+        assert_eq!(hostname_from(None, None, None, None), "unknown");
+    }
+
+    #[test]
+    fn categories_and_only_parsing() {
+        assert_eq!(category_of(".config/kglobalshortcutsrc"), "shortcuts");
+        assert_eq!(category_of(".zshrc"), "shell");
+        assert_eq!(category_of(".config/fontconfig/fonts.conf"), "fonts");
+        assert_eq!(category_of("Pictures/pics/wall.jpg"), "wallpaper");
+        assert_eq!(category_of(".config/kwinrc"), "kde");
+        let args: Vec<String> = ["restore", "f", "--only", "kde, shell"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(parse_only(&args).unwrap(), Some(vec!["kde".into(), "shell".into()]));
+        let args: Vec<String> = ["restore", "f", "--only=bogus"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_only(&args).is_err());
+    }
+
+    #[test]
+    fn diff_and_selective_restore() {
+        let root = std::env::temp_dir().join(format!("dhb-backup-diff-{}", std::process::id()));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join(".config")).unwrap();
+        std::fs::write(src.join(".config/kwinrc"), "new\n").unwrap();
+        std::fs::write(src.join(".config/kglobalshortcutsrc"), "keys\n").unwrap();
+        std::fs::write(src.join(".zshrc"), "shell\n").unwrap();
+        let archive = root.join("backup.tar.gz");
+        save(Some(archive.clone()), &src).unwrap();
+
+        std::fs::create_dir_all(dst.join(".config")).unwrap();
+        std::fs::write(dst.join(".config/kwinrc"), "old\n").unwrap(); // changed
+        std::fs::write(dst.join(".zshrc"), "shell\n").unwrap(); // identical
+        // shortcuts missing
+        let read = read_archive(&archive).unwrap();
+        let d = diff_archive(&read, &dst);
+        assert_eq!(d.changed, vec![".config/kwinrc".to_string()]);
+        assert_eq!(d.missing, vec![".config/kglobalshortcutsrc".to_string()]);
+        assert_eq!(d.identical, 1);
+
+        // Selective: shell only must not touch kde/shortcuts.
+        let only = Some(vec!["shell".to_string()]);
+        restore(&archive, false, &only, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join(".config/kwinrc")).unwrap(), "old\n");
+        assert!(!dst.join(".config/kglobalshortcutsrc").exists());
         std::fs::remove_dir_all(&root).ok();
     }
 }
