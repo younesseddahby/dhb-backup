@@ -111,4 +111,6 @@ counts).
 - AUR package `dhb-backup-bin`
 - Optional package auto-install
 
-GPL-3.0-or-later.
+## License
+
+MIT — see [LICENSE](LICENSE).
