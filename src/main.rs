@@ -935,19 +935,181 @@ fn sync_status(base:&Path)->Result<(),String>{
 
 // ---------------------------------------------------------------- main
 
-fn usage() {
-    eprintln!(
-        "dhb-backup {version} — backup/restore your Arch/KDE setup\n\n\
-         USAGE:\n  dhb-backup save [output.tar.gz]\n  \
-         dhb-backup restore <file.tar.gz> [--dry-run] [--only kde,shortcuts,packages,fonts,shell,wallpaper]\n  \
-         dhb-backup diff <file.tar.gz>\n  \
-         dhb-backup list <file.tar.gz>\n  \
-         dhb-backup sync init [owner/repo] [--create]\n  \
-         dhb-backup push [--force]\n  \
-         dhb-backup pull [backup-name] [--yes]\n  \
-         dhb-backup sync status",
+const COMMANDS: &[&str] = &["save", "list", "diff", "restore", "push", "pull", "sync"];
+
+fn main_help() -> String {
+    format!(
+        "dhb-backup {version} — backup and restore your Arch/KDE setup\n\
+         Panels, shortcuts, themes and packages in one small .tar.gz.\n\n\
+         USAGE:\n  dhb-backup <command> [arguments]\n\n\
+         COMMANDS:\n  \
+         save      Save your current setup to a .tar.gz backup\n  \
+         list      Show what is inside a backup\n  \
+         diff      Compare a backup against your current setup\n  \
+         restore   Restore configs from a backup (auto-backup first)\n  \
+         push      Save and push a backup to your private sync repo\n  \
+         pull      List sync backups, or restore one from the repo\n  \
+         sync      Set up or inspect private-GitHub-repo sync\n  \
+         help      Show this help, or help for one command\n\n\
+         EXAMPLES:\n  \
+         dhb-backup save ~/my-setup.tar.gz\n  \
+         dhb-backup list ~/my-setup.tar.gz\n  \
+         dhb-backup restore ~/my-setup.tar.gz --dry-run\n  \
+         dhb-backup restore ~/my-setup.tar.gz\n  \
+         dhb-backup sync init --create\n  \
+         dhb-backup push\n\n\
+         Run 'dhb-backup help <command>' for details and examples,\n\
+         e.g. 'dhb-backup help restore'.",
         version = env!("CARGO_PKG_VERSION")
-    );
+    )
+}
+
+fn command_help(cmd: &str) -> Option<String> {
+    let text = match cmd {
+        "save" => {
+            "dhb-backup save — save your current Arch/KDE setup\n\n\
+             USAGE:\n  dhb-backup save [output.tar.gz]\n\n\
+             Collects curated KDE/desktop configs (panels, shortcuts, Konsole,\n\
+             color schemes, shell rc files, current wallpaper if under 5 MB),\n\
+             package lists (pacman, AUR, flatpak), enabled user services and\n\
+             font names into one .tar.gz with a manifest.json. Fonts, icons\n\
+             and themes are listed by name, not copied, so a backup stays a\n\
+             few MB. Secrets (~/.ssh, keyrings, browser profiles, .env) are\n\
+             never included. Read-only: save changes nothing on your system.\n\n\
+             ARGUMENTS:\n  \
+             output.tar.gz   Where to write (default: dhb-backup-<date>.tar.gz\n                  \
+             in the current directory)\n\n\
+             EXAMPLES:\n  \
+             dhb-backup save\n  \
+             dhb-backup save ~/my-setup.tar.gz"
+        }
+        "list" => {
+            "dhb-backup list — show what is inside a backup\n\n\
+             USAGE:\n  dhb-backup list <file.tar.gz>\n\n\
+             Prints the manifest: when and where the backup was made, every\n\
+             config file in it, package-list counts, and the fonts/icons/\n\
+             themes recorded by name only. Read-only.\n\n\
+             EXAMPLES:\n  \
+             dhb-backup list ~/my-setup.tar.gz"
+        }
+        "diff" => {
+            "dhb-backup diff — compare a backup against your current setup\n\n\
+             USAGE:\n  dhb-backup diff <file.tar.gz>\n\n\
+             Reports how many files are changed, missing or identical\n\
+             compared with your home directory, and lists the changed and\n\
+             missing ones. Use it before a restore to see exactly what\n\
+             would be overwritten. Read-only.\n\n\
+             EXAMPLES:\n  \
+             dhb-backup diff ~/my-setup.tar.gz"
+        }
+        "restore" => {
+            "dhb-backup restore — restore configs from a backup\n\n\
+             USAGE:\n  dhb-backup restore <file.tar.gz> [--dry-run]\n                     \
+             [--only kde,shortcuts,packages,fonts,shell,wallpaper]\n\n\
+             Places the backed-up config files back into your home\n\
+             directory. Your current configs are auto-backed up first to\n\
+             ~/dhb-backup-before-restore-<date>.tar.gz. Package install\n\
+             commands (pacman/yay) are printed, never run for you — no\n\
+             sudo, you stay in control. Ends with the exact next steps\n\
+             (relogin for panels/shortcuts, fc-cache for fonts, themes and\n\
+             icons to reinstall by name).\n\n\
+             OPTIONS:\n  \
+             --dry-run        Preview only: show what would be written,\n                   \
+             change nothing\n  \
+             --only <list>    Restore only these categories, comma-separated:\n                   \
+             kde, shortcuts, packages, fonts, shell, wallpaper\n\n\
+             EXAMPLES:\n  \
+             dhb-backup restore ~/my-setup.tar.gz --dry-run\n  \
+             dhb-backup restore ~/my-setup.tar.gz\n  \
+             dhb-backup restore ~/my-setup.tar.gz --only shortcuts\n  \
+             dhb-backup restore ~/my-setup.tar.gz --only kde,packages,fonts"
+        }
+        "push" => {
+            "dhb-backup push — save and push a backup to your sync repo\n\n\
+             USAGE:\n  dhb-backup push [--force]\n\n\
+             Saves a fresh backup and pushes it to the private GitHub repo\n\
+             configured by 'dhb-backup sync init'. Keeps the last 5\n\
+             backups and prunes older ones. Before pushing, saved text\n\
+             files are scanned for secret-looking content (tokens, API\n\
+             keys, password assignments); a hit aborts the push and names\n\
+             the file and pattern, never the value.\n\n\
+             OPTIONS:\n  \
+             --force   Push even if the secret scan found something\n            \
+             (only if you are sure it is not a real secret)\n\n\
+             EXAMPLES:\n  \
+             dhb-backup push"
+        }
+        "pull" => {
+            "dhb-backup pull — list or restore backups from your sync repo\n\n\
+             USAGE:\n  dhb-backup pull [backup-name] [--yes]\n\n\
+             With no name, lists the backups in your private sync repo.\n\
+             With a name (exact or a unique part of it), shows a dry-run\n\
+             preview, asks for confirmation, then restores it — your\n\
+             current configs are auto-backed up first, as with restore.\n\n\
+             OPTIONS:\n  \
+             --yes   Skip the confirmation prompt\n\n\
+             EXAMPLES:\n  \
+             dhb-backup pull\n  \
+             dhb-backup pull backup-2026-12-31_130031-youss.tar.gz"
+        }
+        "sync" => {
+            "dhb-backup sync — keep backups in a private GitHub repo\n\n\
+             USAGE:\n  dhb-backup sync init [owner/repo] [--create]\n  \
+             dhb-backup sync status\n\n\
+             Sync stores backups off-machine in a private GitHub repo\n\
+             (public repos are refused). Needs git and the gh CLI\n\
+             ('gh auth login'). After init, use 'dhb-backup push' and\n\
+             'dhb-backup pull'.\n\n\
+             COMMANDS:\n  \
+             init [owner/repo]   One-time setup. Default repo name:\n                      \
+             dhb-backup-data under your GitHub login.\n                      \
+             --create creates it (private) if missing.\n  \
+             status              Show repo, clone path and backups.\n\n\
+             EXAMPLES:\n  \
+             dhb-backup sync init --create\n  \
+             dhb-backup sync init yourname/dhb-backup-data\n  \
+             dhb-backup sync status"
+        }
+        _ => return None,
+    };
+    Some(text.to_string())
+}
+
+#[derive(Debug, PartialEq)]
+enum HelpAction {
+    Show(String),
+    Error(String),
+}
+
+/// Decide whether `args` is a help/version request. Pure, so routing is
+/// testable without spawning the binary. `None` = run the command normally.
+fn help_action(args: &[String]) -> Option<HelpAction> {
+    let first = args.first().map(|s| s.as_str())?;
+    match first {
+        "--help" | "-h" | "help" => match args.get(1).map(|s| s.as_str()) {
+            None => Some(HelpAction::Show(main_help())),
+            // `help sync init` / `help sync status` show the sync help.
+            Some("sync") => Some(HelpAction::Show(command_help("sync").unwrap())),
+            Some(cmd) => match command_help(cmd) {
+                Some(text) => Some(HelpAction::Show(text)),
+                None => Some(HelpAction::Error(format!(
+                    "unknown help topic '{cmd}'\nRun 'dhb-backup --help' to see the commands."
+                ))),
+            },
+        },
+        "--version" | "-V" => Some(HelpAction::Show(format!(
+            "dhb-backup {}",
+            env!("CARGO_PKG_VERSION")
+        ))),
+        cmd if COMMANDS.contains(&cmd) => {
+            if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+                Some(HelpAction::Show(command_help(cmd).unwrap()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn main() {
@@ -958,21 +1120,32 @@ fn main() {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match help_action(&args) {
+        Some(HelpAction::Show(text)) => {
+            println!("{text}");
+            return;
+        }
+        Some(HelpAction::Error(msg)) => {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
+        None => {}
+    }
     let result = match args.first().map(|s| s.as_str()) {
         Some("save") => save(args.get(1).map(PathBuf::from), &home()).map(|_| ()),
         Some("list") => match args.get(1) {
             Some(p) => list(Path::new(p)),
-            None => Err("list needs a backup file".into()),
+            None => Err("list needs a backup file (see: dhb-backup help list)".into()),
         },
         Some("diff") => match args.get(1) {
             Some(p) => diff(Path::new(p), &home()),
-            None => Err("diff needs a backup file".into()),
+            None => Err("diff needs a backup file (see: dhb-backup help diff)".into()),
         },
         Some("restore") => match args.get(1) {
             Some(p) => parse_only(&args).and_then(|only| {
                 restore(Path::new(p), args.iter().any(|a| a == "--dry-run"), &only, &home())
             }),
-            None => Err("restore needs a backup file".into()),
+            None => Err("restore needs a backup file (see: dhb-backup help restore)".into()),
         },
         Some("sync") => match args.get(1).map(|s| s.as_str()) {
             Some("init") => sync_init(
@@ -981,7 +1154,10 @@ fn main() {
                 &home(),
             ),
             Some("status") => sync_status(&home()),
-            _ => Err("usage: dhb-backup sync init [owner/repo] [--create] | dhb-backup sync status".into()),
+            Some(other) => Err(format!(
+                "unknown sync command '{other}'\nRun 'dhb-backup help sync' for usage."
+            )),
+            None => Err("sync needs a subcommand: init or status\nRun 'dhb-backup help sync' for usage.".into()),
         },
         Some("push") => sync_push(args.iter().any(|a| a == "--force"), &home()),
         Some("pull") => sync_pull(
@@ -989,8 +1165,13 @@ fn main() {
             args.iter().any(|a| a == "--yes"),
             &home(),
         ),
-        _ => {
-            usage();
+        Some(other) => {
+            eprintln!("error: unknown command '{other}'");
+            eprintln!("Run 'dhb-backup --help' to see the commands.");
+            std::process::exit(2);
+        }
+        None => {
+            eprintln!("{}", main_help());
             std::process::exit(2);
         }
     };
@@ -1224,5 +1405,61 @@ mod tests {
         sync_status(&home_dir).unwrap();
         std::env::remove_var("DHB_BACKUP_REPO_DIR");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn help_routing() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let shown = |a: &[&str]| match help_action(&v(a)) {
+            Some(HelpAction::Show(t)) => t,
+            other => panic!("expected Show for {a:?}, got {other:?}"),
+        };
+        // Main help via every spelling, listing all commands + examples.
+        for a in [&["--help"][..], &["-h"][..], &["help"][..]] {
+            let t = shown(a);
+            for cmd in COMMANDS {
+                assert!(t.contains(cmd), "main help missing {cmd}");
+            }
+            assert!(t.contains("EXAMPLES:"));
+            assert!(t.contains("dhb-backup save ~/my-setup.tar.gz"));
+            assert!(t.contains("help <command>"));
+        }
+        // Per-command help via `help <cmd>` and `<cmd> --help`/`-h`.
+        for cmd in COMMANDS {
+            for a in [vec!["help", cmd], vec![cmd, "--help"], vec![cmd, "-h"]] {
+                let t = shown(&a);
+                assert!(t.contains("USAGE:"), "{a:?} missing USAGE");
+                assert!(t.contains("EXAMPLES:"), "{a:?} missing EXAMPLES");
+                assert!(t.contains(&format!("dhb-backup {cmd}")), "{a:?}");
+            }
+        }
+        // Detailed content spot checks.
+        let t = shown(&["restore", "--help"]);
+        assert!(t.contains("--dry-run") && t.contains("--only"));
+        assert!(t.contains("auto-backed up"));
+        let t = shown(&["help", "sync", "init"]);
+        assert!(t.contains("--create") && t.contains("sync status"));
+        let t = shown(&["sync", "init", "--help"]);
+        assert!(t.contains("--create"));
+        assert!(shown(&["push", "--help"]).contains("--force"));
+        assert!(shown(&["pull", "--help"]).contains("--yes"));
+        // Unknown help topic: error with a --help hint.
+        match help_action(&v(&["help", "bogus"])) {
+            Some(HelpAction::Error(m)) => {
+                assert!(m.contains("bogus"));
+                assert!(m.contains("dhb-backup --help"));
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert!(command_help("bogus").is_none());
+        // Normal commands and unknown commands are not help requests
+        // (main reports unknown commands with the same --help hint).
+        assert_eq!(help_action(&v(&["save"])), None);
+        assert_eq!(help_action(&v(&["restore", "f.tar.gz", "--dry-run"])), None);
+        assert_eq!(help_action(&v(&["bogus"])), None);
+        assert_eq!(help_action(&v(&[])), None);
+        // Version.
+        assert!(shown(&["--version"]).contains(env!("CARGO_PKG_VERSION")));
+        assert!(shown(&["-V"]).contains("dhb-backup"));
     }
 }

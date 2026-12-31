@@ -6,6 +6,28 @@ shortcuts, themes and packages.
 One small Rust binary, no runtime dependencies. Works on any Arch
 install; part of the DHB family.
 
+## Quickstart (60 seconds)
+
+```sh
+# 1. Install
+curl -L https://github.com/younesseddahby/dhb-backup/releases/latest/download/dhb-backup-x86_64.tar.gz | tar -xz && sudo install -m755 dhb-backup /usr/local/bin/
+
+# 2. Save your setup (panels, shortcuts, themes, package lists)
+dhb-backup save ~/my-setup.tar.gz
+
+# 3. On a fresh install: preview, then restore
+dhb-backup restore ~/my-setup.tar.gz --dry-run   # changes nothing
+dhb-backup restore ~/my-setup.tar.gz             # auto-backs up current configs first
+
+# 4. Optional: keep backups in a private GitHub repo (needs gh CLI)
+dhb-backup sync init --create
+dhb-backup push
+```
+
+Stuck? `dhb-backup --help` lists every command, and
+`dhb-backup help restore` (or any command) shows detailed help with
+examples.
+
 ## Install
 
 ```sh
