@@ -49,6 +49,33 @@ dhb-backup restore ~/my-setup.tar.gz --only kde,shortcuts
 dhb-backup restore ~/my-setup.tar.gz --only packages,fonts,shell,wallpaper
 ```
 
+## Sync (private GitHub repo)
+
+Keep backups off-machine in a **private** GitHub repo (public repos
+are refused). Needs `git` and the `gh` CLI (`gh auth login`).
+
+```sh
+# One-time setup (creates the private repo with --create,
+# default name: dhb-backup-data)
+dhb-backup sync init --create
+# or: dhb-backup sync init yourname/dhb-backup-data
+
+# Save + push a backup (keeps the last 5, prunes older)
+dhb-backup push
+
+# List backups in the repo, then restore one
+# (dry-run preview first, asks before restoring; --yes skips)
+dhb-backup pull
+dhb-backup pull backup-2026-12-31_124821-youss.tar.gz
+
+dhb-backup sync status
+```
+
+Before pushing, saved text files are scanned for secret-looking
+content (tokens, API keys, password assignments). A hit aborts the
+push and names the file and pattern — never the value. `--force`
+overrides if it is not a real secret.
+
 Categories for `--only`: `kde`, `shortcuts`, `packages`, `fonts`,
 `shell`, `wallpaper`.
 
@@ -107,7 +134,7 @@ counts).
 ## Roadmap
 
 - GUI (Tauri, same stack as To Do)
-- Encrypted backups, sync to a private repo
+- Encrypted backups
 - AUR package `dhb-backup-bin`
 - Optional package auto-install
 

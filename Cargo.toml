@@ -1,6 +1,6 @@
 [package]
 name = "dhb-backup"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Backup and restore your Arch/KDE setup in one command — panels, shortcuts, themes and packages."
 license = "GPL-3.0-or-later"

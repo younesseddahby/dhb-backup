@@ -731,6 +731,208 @@ fn print_next_steps(a: &Archive, dry_run: bool, only: &Option<Vec<String>>) {
     }
 }
 
+
+// ---------------------------------------------------------------- sync
+
+#[derive(Serialize, Deserialize, Debug, Default)]
+struct SyncConfig { repo: String }
+
+fn sync_config_path(base:&Path)->PathBuf{ base.join(".config/dhb-backup/sync.json") }
+fn sync_repo_dir(base:&Path)->PathBuf{
+    std::env::var_os("DHB_BACKUP_REPO_DIR").map(PathBuf::from)
+        .unwrap_or_else(|| base.join(".local/share/dhb-backup/repo"))
+}
+fn load_sync_config(base:&Path)->Result<SyncConfig,String>{
+    let path=sync_config_path(base);
+    let text=std::fs::read_to_string(&path).map_err(|_| "sync is not set up yet — run: dhb-backup sync init [--create]".to_string())?;
+    serde_json::from_str(&text).map_err(|e| format!("bad sync config: {e}"))
+}
+fn save_sync_config(base:&Path,cfg:&SyncConfig)->Result<(),String>{
+    let path=sync_config_path(base);
+    if let Some(parent)=path.parent(){ std::fs::create_dir_all(parent).map_err(|e|e.to_string())?; }
+    std::fs::write(&path,serde_json::to_string_pretty(cfg).unwrap()).map_err(|e|e.to_string())
+}
+fn git(dir:Option<&Path>,args:&[&str])->Result<String,String>{
+    let mut cmd=Command::new("git");
+    if let Some(d)=dir{ cmd.arg("-C").arg(d); }
+    let out=cmd.args(args).output().map_err(|e| format!("run git: {e} (is git installed?)"))?;
+    if out.status.success(){ Ok(String::from_utf8_lossy(&out.stdout).to_string()) }
+    else { Err(format!("git {} failed: {}",args.join(" "),String::from_utf8_lossy(&out.stderr).trim())) }
+}
+fn gh_available()->bool{ Command::new("gh").arg("--version").output().map(|o|o.status.success()).unwrap_or(false) }
+
+/// Parse `gh repo view --json isPrivate` output. Err = refuse.
+fn check_private_json(json:&str)->Result<(),String>{
+    let v:serde_json::Value=serde_json::from_str(json).map_err(|e|format!("bad gh output: {e}"))?;
+    if v.get("isPrivate").and_then(|b|b.as_bool())==Some(true){ Ok(()) }
+    else { Err("refusing: that repository is PUBLIC. Backups contain your configs — use a private repo.".into()) }
+}
+
+fn resolve_repo(arg:Option<&str>)->Result<String,String>{
+    match arg {
+        Some(a) if a.contains('/') => Ok(a.trim_end_matches(".git").to_string()),
+        other => {
+            let name=other.unwrap_or("dhb-backup-data");
+            if !gh_available(){ return Err("gh CLI not found. Install it (sudo pacman -S github-cli), run `gh auth login`, or pass the full owner/repo.".into()); }
+            let owner=run_capture("gh",&["api","user","--jq",".login"])
+                .map(|s|s.trim().to_string()).filter(|s|!s.is_empty())
+                .ok_or("could not get your GitHub login — run `gh auth login` first, or pass owner/repo.")?;
+            Ok(format!("{owner}/{name}"))
+        }
+    }
+}
+
+fn sync_init(arg:Option<&str>,create:bool,base:&Path)->Result<(),String>{
+    let repo=resolve_repo(arg)?;
+    if !gh_available(){
+        return Err("gh CLI not found. Install it (sudo pacman -S github-cli) and run `gh auth login`, then retry.".into());
+    }
+    match run_capture("gh",&["repo","view",&repo,"--json","isPrivate"]) {
+        Some(json)=> check_private_json(&json)?,
+        None if create => {
+            println!("Creating private repository {repo} …");
+            let out=Command::new("gh").args(["repo","create",&repo,"--private"]).output().map_err(|e|e.to_string())?;
+            if !out.status.success(){ return Err(format!("gh repo create failed: {}",String::from_utf8_lossy(&out.stderr).trim())); }
+        }
+        None => return Err(format!("repository {repo} not found (or gh is not authenticated — run `gh auth login`). Create it as a PRIVATE repo first, or rerun with --create.")),
+    }
+    let dir=sync_repo_dir(base);
+    if dir.join(".git").is_dir(){
+        println!("Already cloned at {}",dir.display());
+        let _=git(Some(&dir),&["pull","--ff-only"]);
+    } else {
+        if let Some(parent)=dir.parent(){ std::fs::create_dir_all(parent).map_err(|e|e.to_string())?; }
+        let url=format!("https://github.com/{repo}.git");
+        git(None,&["clone",&url,&dir.to_string_lossy()])?;
+        println!("Cloned {repo} to {}",dir.display());
+    }
+    save_sync_config(base,&SyncConfig{repo:repo.clone()})?;
+    println!("Sync ready: {repo} (private). Next: dhb-backup push");
+    Ok(())
+}
+
+/// Secret-looking patterns. Returns (file, pattern name) — never values.
+fn scan_secrets(a:&Archive)->Vec<(String,String)>{
+    const NEEDLES:&[(&str,&str)]=&[
+        ("-----BEGIN","private key block"),
+        ("ghp_","GitHub token"),("github_pat_","GitHub token"),("gho_","GitHub token"),
+        ("AKIA","AWS access key"),("xoxb-","Slack token"),("xoxp-","Slack token"),
+        ("sk-proj-","API key"),("AIza","Google API key"),
+    ];
+    const ASSIGNS:&[&str]=&["password","passwd","api_key","apikey","api-key","secret","token","access_key","private_key"];
+    let mut hits=Vec::new();
+    for (rel,bytes) in &a.home_files {
+        let Ok(text)=std::str::from_utf8(bytes) else { continue };
+        for (needle,name) in NEEDLES {
+            if text.contains(needle){ hits.push((rel.clone(),name.to_string())); }
+        }
+        for line in text.lines() {
+            let low=line.to_lowercase();
+            for key in ASSIGNS {
+                if let Some(pos)=low.find(key){
+                    let rest=&line[pos+key.len()..];
+                    let rest=rest.trim_start();
+                    if let Some(v)=rest.strip_prefix('=').or_else(||rest.strip_prefix(':')){
+                        let v=v.trim().trim_matches(|c|c=='"'||c=='\''||c==';');
+                        // ignore empty, variable refs, placeholders
+                        if v.len()>=8 && !v.starts_with('$') && !v.starts_with('{') && !v.to_lowercase().contains("example") && !v.to_lowercase().contains("your") {
+                            hits.push((rel.clone(),format!("{key} assignment")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hits.sort(); hits.dedup(); hits
+}
+
+fn backup_files(dir:&Path)->Vec<String>{
+    let mut names:Vec<String>=std::fs::read_dir(dir).map(|rd| rd.flatten()
+        .map(|e|e.file_name().to_string_lossy().to_string())
+        .filter(|n|n.starts_with("backup-")&&n.ends_with(".tar.gz")).collect()).unwrap_or_default();
+    names.sort(); names
+}
+/// Names to delete so only `keep` newest remain.
+fn prune_list(names:&[String],keep:usize)->Vec<String>{
+    if names.len()<=keep { Vec::new() } else { names[..names.len()-keep].to_vec() }
+}
+
+fn sync_push(force:bool,base:&Path)->Result<(),String>{
+    let cfg=load_sync_config(base)?;
+    let dir=sync_repo_dir(base);
+    if !dir.join(".git").is_dir(){ return Err("sync repo not cloned — run: dhb-backup sync init".into()); }
+    let _=git(Some(&dir),&["pull","--ff-only"]);
+    let tmp=std::env::temp_dir().join(format!("dhb-backup-push-{}.tar.gz",std::process::id()));
+    save(Some(tmp.clone()),base)?;
+    let archive=read_archive(&tmp)?;
+    let hits=scan_secrets(&archive);
+    if !hits.is_empty() && !force {
+        let _=std::fs::remove_file(&tmp);
+        eprintln!("warning: secret-looking content in saved files (values not shown):");
+        for (file,pat) in &hits { eprintln!("  {file}: {pat}"); }
+        return Err("push aborted. Remove the secret from that file, or rerun with --force if it is not a real secret.".into());
+    }
+    if !hits.is_empty(){ eprintln!("warning: pushing despite {} secret-looking hit(s) (--force).",hits.len()); }
+    let host: String = hostname().chars().map(|c| if c.is_alphanumeric()||c=='-' {c} else {'-'}).collect();
+    let name=format!("backup-{}-{}.tar.gz",now_stamp(),host);
+    std::fs::copy(&tmp,dir.join(&name)).map_err(|e|e.to_string())?;
+    let _=std::fs::remove_file(&tmp);
+    for old in prune_list(&backup_files(&dir),5){
+        let _=std::fs::remove_file(dir.join(&old));
+        println!("pruned old backup {old}");
+    }
+    git(Some(&dir),&["add","-A"])?;
+    git(Some(&dir),&["commit","-m",&format!("backup {} {}",now_stamp(),host)])?;
+    git(Some(&dir),&["push"])?;
+    println!("Pushed {name} to {} (private).",cfg.repo);
+    Ok(())
+}
+
+fn sync_pull(name:Option<&str>,yes:bool,base:&Path)->Result<(),String>{
+    let cfg=load_sync_config(base)?;
+    let dir=sync_repo_dir(base);
+    if !dir.join(".git").is_dir(){ return Err("sync repo not cloned — run: dhb-backup sync init".into()); }
+    let _=git(Some(&dir),&["pull","--ff-only"]);
+    let names=backup_files(&dir);
+    if names.is_empty(){ return Err(format!("no backups in {} yet — run dhb-backup push first.",cfg.repo)); }
+    let Some(want)=name else {
+        println!("Backups in {} (newest last):",cfg.repo);
+        for n in &names { println!("  {n}"); }
+        println!("\nRestore one with: dhb-backup pull <name>");
+        return Ok(());
+    };
+    let chosen=names.iter().find(|n| n.as_str()==want || n.contains(want))
+        .ok_or_else(|| format!("no backup matching '{want}'. Available: {}",names.join(", ")))?;
+    let path=dir.join(chosen);
+    println!("Preview of {chosen}:");
+    restore(&path,true,&None,base)?;
+    if !yes {
+        print!("\nRestore {chosen}? Current configs are auto-backed up first. [y/N] ");
+        std::io::stdout().flush().ok();
+        let mut answer=String::new();
+        std::io::stdin().read_line(&mut answer).map_err(|e|e.to_string())?;
+        if !matches!(answer.trim().to_lowercase().as_str(),"y"|"yes"){
+            println!("Cancelled, nothing changed.");
+            return Ok(());
+        }
+    }
+    restore(&path,false,&None,base)
+}
+
+fn sync_status(base:&Path)->Result<(),String>{
+    let cfg=load_sync_config(base)?;
+    let dir=sync_repo_dir(base);
+    println!("repo: {} (private)",cfg.repo);
+    println!("clone: {}",dir.display());
+    let names=backup_files(&dir);
+    println!("backups: {}",names.len());
+    for n in &names { println!("  {n}"); }
+    if let Ok(log)=git(Some(&dir),&["log","-1","--format=%ci %s"]){
+        println!("last commit: {}",log.trim());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- main
 
 fn usage() {
@@ -739,7 +941,11 @@ fn usage() {
          USAGE:\n  dhb-backup save [output.tar.gz]\n  \
          dhb-backup restore <file.tar.gz> [--dry-run] [--only kde,shortcuts,packages,fonts,shell,wallpaper]\n  \
          dhb-backup diff <file.tar.gz>\n  \
-         dhb-backup list <file.tar.gz>",
+         dhb-backup list <file.tar.gz>\n  \
+         dhb-backup sync init [owner/repo] [--create]\n  \
+         dhb-backup push [--force]\n  \
+         dhb-backup pull [backup-name] [--yes]\n  \
+         dhb-backup sync status",
         version = env!("CARGO_PKG_VERSION")
     );
 }
@@ -768,6 +974,21 @@ fn main() {
             }),
             None => Err("restore needs a backup file".into()),
         },
+        Some("sync") => match args.get(1).map(|s| s.as_str()) {
+            Some("init") => sync_init(
+                args.get(2).map(|s| s.as_str()).filter(|a| !a.starts_with("--")),
+                args.iter().any(|a| a == "--create"),
+                &home(),
+            ),
+            Some("status") => sync_status(&home()),
+            _ => Err("usage: dhb-backup sync init [owner/repo] [--create] | dhb-backup sync status".into()),
+        },
+        Some("push") => sync_push(args.iter().any(|a| a == "--force"), &home()),
+        Some("pull") => sync_pull(
+            args.get(1).map(|s| s.as_str()).filter(|a| !a.starts_with("--")),
+            args.iter().any(|a| a == "--yes"),
+            &home(),
+        ),
         _ => {
             usage();
             std::process::exit(2);
@@ -948,6 +1169,60 @@ mod tests {
         restore(&archive, false, &only, &dst).unwrap();
         assert_eq!(std::fs::read_to_string(dst.join(".config/kwinrc")).unwrap(), "old\n");
         assert!(!dst.join(".config/kglobalshortcutsrc").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+    #[test]
+    fn secret_scan_and_public_refusal_and_prune() {
+        assert!(check_private_json(r#"{"isPrivate":true}"#).is_ok());
+        assert!(check_private_json(r#"{"isPrivate":false}"#).is_err());
+        let names: Vec<String> = (1..=7).map(|i| format!("backup-2026-12-3{i}_x.tar.gz")).collect();
+        assert_eq!(prune_list(&names, 5).len(), 2);
+        assert!(prune_list(&names[..3], 5).is_empty());
+        let a = Archive {
+            manifest: Manifest::default(),
+            home_files: vec![
+                (".zshrc".into(), b"export TOKEN=supersecretvalue123\n".to_vec()),
+                (".config/kwinrc".into(), b"[Windows]\n".to_vec()),
+            ],
+            lists: BTreeMap::new(),
+        };
+        let hits = scan_secrets(&a);
+        assert!(hits.iter().any(|(f, _)| f == ".zshrc"));
+        assert!(hits.iter().all(|(_, p)| !p.contains("supersecret")));
+    }
+
+    #[test]
+    fn sync_roundtrip_local_bare() {
+        // Local bare repo as the "private GitHub repo" remote.
+        let root = std::env::temp_dir().join(format!("dhb-backup-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home_dir = root.join("home");
+        let bare = root.join("remote.git");
+        std::fs::create_dir_all(home_dir.join(".config")).unwrap();
+        std::fs::write(home_dir.join(".config/kwinrc"), "[Windows]\nFocus=1\n").unwrap();
+        git(None, &["init", "--bare", &bare.to_string_lossy()]).unwrap();
+        let repo_dir = root.join("clone");
+        git(None, &["clone", &bare.to_string_lossy(), &repo_dir.to_string_lossy()]).unwrap();
+        git(Some(&repo_dir), &["config", "user.email", "t@t"]).unwrap();
+        git(Some(&repo_dir), &["config", "user.name", "t"]).unwrap();
+        std::env::set_var("DHB_BACKUP_REPO_DIR", &repo_dir);
+        save_sync_config(&home_dir, &SyncConfig { repo: "test/dhb-backup-data".into() }).unwrap();
+
+        sync_push(false, &home_dir).unwrap();
+        assert_eq!(backup_files(&repo_dir).len(), 1);
+        // secret aborts push
+        std::fs::write(home_dir.join(".zshrc"), "export API_KEY=supersecretvalue123\n").unwrap();
+        assert!(sync_push(false, &home_dir).is_err());
+        assert_eq!(backup_files(&repo_dir).len(), 1);
+        std::fs::remove_file(home_dir.join(".zshrc")).unwrap();
+        // pull lists, then restores with --yes
+        sync_pull(None, true, &home_dir).unwrap();
+        std::fs::write(home_dir.join(".config/kwinrc"), "changed\n").unwrap();
+        let name = backup_files(&repo_dir)[0].clone();
+        sync_pull(Some(&name), true, &home_dir).unwrap();
+        assert_eq!(std::fs::read_to_string(home_dir.join(".config/kwinrc")).unwrap(), "[Windows]\nFocus=1\n");
+        sync_status(&home_dir).unwrap();
+        std::env::remove_var("DHB_BACKUP_REPO_DIR");
         std::fs::remove_dir_all(&root).ok();
     }
 }
