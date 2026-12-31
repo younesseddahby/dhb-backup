@@ -24,6 +24,12 @@ struct Manifest {
     distro: String,
     files: Vec<String>,
     packages: BTreeMap<String, usize>,
+    /// Big stuff recorded by name only, never copied: dir -> entries.
+    #[serde(default)]
+    listed: BTreeMap<String, Vec<String>>,
+    /// Files skipped for exceeding the size cap: "path (size)".
+    #[serde(default)]
+    skipped_large: Vec<String>,
 }
 
 // ---------------------------------------------------------------- what we save
@@ -65,11 +71,23 @@ const CONFIG_DIRS: &[&str] = &[
     ".config/plasma",
     ".local/share/konsole",
     ".local/share/color-schemes",
-    ".local/share/plasma",
-    ".local/share/icons",
-    ".local/share/fonts",
     ".config/systemd/user",
 ];
+
+/// Big directories: recorded in the manifest by name only, never copied.
+/// Packing these whole made a 264 MB backup on a real machine.
+const LIST_DIRS: &[&str] = &[
+    ".local/share/icons",
+    ".local/share/fonts",
+    ".local/share/plasma",
+    ".local/share/themes",
+    ".themes",
+    ".icons",
+    "Pictures/Wallpapers",
+];
+
+/// Per-file cap: anything bigger is skipped and reported, never packed.
+const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Never saved, even if a future list entry would match. Secrets stay home.
 const DENYLIST: &[&str] = &[
@@ -165,22 +183,97 @@ fn now_stamp() -> String {
         .unwrap_or_else(|| "unknown-date".into())
 }
 
-fn collect_files(base: &Path) -> Vec<String> {
+fn human_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn file_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Returns (files to pack, files skipped for size).
+fn collect_files(base: &Path) -> (Vec<String>, Vec<String>) {
     let mut files = Vec::new();
+    let mut skipped = Vec::new();
+    let consider = |rel: String, files: &mut Vec<String>, skipped: &mut Vec<String>| {
+        let size = file_size(&base.join(&rel));
+        if size > MAX_FILE_BYTES {
+            skipped.push(format!("{rel} ({})", human_size(size)));
+        } else {
+            files.push(rel);
+        }
+    };
     for rel in CONFIG_FILES {
         if base.join(rel).is_file() && !is_denied(rel) && !is_machine_specific(rel) {
-            files.push(rel.to_string());
+            consider(rel.to_string(), &mut files, &mut skipped);
         }
     }
     for dir in CONFIG_DIRS {
         let root = base.join(dir);
         if root.is_dir() {
-            walk(&root, base, &mut files);
+            let mut found = Vec::new();
+            walk(&root, base, &mut found);
+            for rel in found {
+                consider(rel, &mut files, &mut skipped);
+            }
+        }
+    }
+    // Current wallpaper: include the file itself only if it is small.
+    if let Some(rel) = current_wallpaper(base) {
+        if !files.contains(&rel) {
+            consider(rel, &mut files, &mut skipped);
         }
     }
     files.sort();
     files.dedup();
-    files
+    skipped.sort();
+    (files, skipped)
+}
+
+/// Wallpaper path from the plasma applets config, if inside $HOME.
+fn current_wallpaper(base: &Path) -> Option<String> {
+    let cfg = std::fs::read_to_string(
+        base.join(".config/plasma-org.kde.plasma.desktop-appletsrc"),
+    )
+    .ok()?;
+    for line in cfg.lines() {
+        if let Some(v) = line.trim().strip_prefix("Image=") {
+            let v = v.trim().trim_start_matches("file://");
+            let path = Path::new(v);
+            if let Ok(rel) = path.strip_prefix(base) {
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if !rel.is_empty() && base.join(&rel).is_file() && !is_denied(&rel) {
+                    return Some(rel);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Names inside big dirs (top level only), for the manifest.
+fn collect_listed(base: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut listed = BTreeMap::new();
+    for dir in LIST_DIRS {
+        let root = base.join(dir);
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            if !names.is_empty() {
+                names.sort();
+                listed.insert(dir.to_string(), names);
+            }
+        }
+    }
+    listed
 }
 
 fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
@@ -229,8 +322,10 @@ fn save(output: Option<PathBuf>, base: &Path) -> Result<PathBuf, String> {
     let out_path = output.unwrap_or_else(|| {
         PathBuf::from(format!("dhb-backup-{}.tar.gz", now_stamp()))
     });
-    let files = collect_files(base);
+    let (files, skipped_large) = collect_files(base);
     let lists = collect_lists();
+    let listed = collect_listed(base);
+    let total_bytes: u64 = files.iter().map(|rel| file_size(&base.join(rel))).sum();
 
     let manifest = Manifest {
         tool: "dhb-backup".into(),
@@ -243,6 +338,8 @@ fn save(output: Option<PathBuf>, base: &Path) -> Result<PathBuf, String> {
             .iter()
             .map(|(k, v)| (k.clone(), v.lines().filter(|l| !l.trim().is_empty()).count()))
             .collect(),
+        listed,
+        skipped_large: skipped_large.clone(),
     };
 
     let file = File::create(&out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?;
@@ -264,9 +361,22 @@ fn save(output: Option<PathBuf>, base: &Path) -> Result<PathBuf, String> {
         .finish()
         .map_err(|e| e.to_string())?;
 
-    println!("Saved {} config files to {}", files.len(), out_path.display());
+    let archive_size = file_size(&out_path);
+    println!(
+        "Saved {} config files ({}) to {} ({})",
+        files.len(),
+        human_size(total_bytes),
+        out_path.display(),
+        human_size(archive_size)
+    );
     for (name, count) in &manifest.packages {
         println!("  {name}: {count}");
+    }
+    for (dir, names) in &manifest.listed {
+        println!("  listed only, not copied: {dir} ({} entries)", names.len());
+    }
+    for skipped in &skipped_large {
+        println!("  skipped, over {}: {skipped}", human_size(MAX_FILE_BYTES));
     }
     Ok(out_path)
 }
@@ -339,6 +449,18 @@ fn list(path: &Path) -> Result<(), String> {
     println!("\n{} config files:", m.files.len());
     for f in &m.files {
         println!("  {f}");
+    }
+    if !m.listed.is_empty() {
+        println!("\nlisted only (not copied, reinstall/re-download these):");
+        for (dir, names) in &m.listed {
+            println!("  {dir}: {}", names.join(", "));
+        }
+    }
+    if !m.skipped_large.is_empty() {
+        println!("\nskipped, over {}:", human_size(MAX_FILE_BYTES));
+        for skipped in &m.skipped_large {
+            println!("  {skipped}");
+        }
     }
     if !m.packages.is_empty() {
         println!("\npackage lists:");
@@ -488,6 +610,8 @@ mod tests {
             distro: "Arch Linux".into(),
             files: vec![".config/kwinrc".into()],
             packages: [("pacman-explicit.txt".into(), 42)].into_iter().collect(),
+            listed: BTreeMap::new(),
+            skipped_large: Vec::new(),
         };
         let json = serde_json::to_string(&m).unwrap();
         let back: Manifest = serde_json::from_str(&json).unwrap();
@@ -527,6 +651,41 @@ mod tests {
             .collect();
         assert_eq!(snapshots.len(), 1);
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+    #[test]
+    fn large_files_listed_not_packed() {
+        let root = std::env::temp_dir().join(format!("dhb-backup-big-{}", std::process::id()));
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join(".config/konsole")).unwrap();
+        std::fs::create_dir_all(src.join(".local/share/fonts")).unwrap();
+        std::fs::write(src.join(".config/kwinrc"), "[Windows]\n").unwrap();
+        // 6 MB file inside a config dir: over the cap, must be skipped.
+        std::fs::write(
+            src.join(".config/konsole/huge.profile"),
+            vec![b'x'; 6 * 1024 * 1024],
+        )
+        .unwrap();
+        // Big font: dir is listed by name, file never packed.
+        std::fs::write(
+            src.join(".local/share/fonts/BigFont.ttf"),
+            vec![b'y'; 8 * 1024 * 1024],
+        )
+        .unwrap();
+
+        let archive = root.join("backup.tar.gz");
+        save(Some(archive.clone()), &src).unwrap();
+        assert!(file_size(&archive) < 1024 * 1024, "archive must stay small");
+
+        let read = read_archive(&archive).unwrap();
+        assert!(read.home_files.iter().all(|(rel, _)| !rel.contains("huge")));
+        assert!(read.home_files.iter().all(|(rel, _)| !rel.contains("BigFont")));
+        assert_eq!(read.manifest.skipped_large.len(), 1);
+        assert!(read.manifest.skipped_large[0].contains("huge.profile"));
+        assert_eq!(
+            read.manifest.listed[".local/share/fonts"],
+            vec!["BigFont.ttf".to_string()]
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }
