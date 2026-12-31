@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/dhb-backup dist/
+          cp README.md dist/
+          tar -czf dhb-backup-x86_64.tar.gz -C dist dhb-backup README.md
+          sha256sum dhb-backup-x86_64.tar.gz > dhb-backup-x86_64.tar.gz.sha256
+          cat dhb-backup-x86_64.tar.gz.sha256
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dhb-backup-x86_64.tar.gz
+            dhb-backup-x86_64.tar.gz.sha256
+          generate_release_notes: true
